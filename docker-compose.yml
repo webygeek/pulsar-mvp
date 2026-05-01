@@ -1,0 +1,101 @@
+services:
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: pulsar_timescaledb
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+    command:
+      - postgres
+      - -c
+      - max_locks_per_transaction=512
+    volumes:
+      - pulsar_pg_data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: pulsar_redis
+    volumes:
+      - pulsar_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build: ./services/api
+    container_name: pulsar_api
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${DB_USER}:${DB_PASSWORD}@timescaledb:5432/${DB_NAME}
+      REDIS_URL: redis://redis:6379/0
+      FRED_API_KEY: ${FRED_API_KEY}
+      RZP_KEY_ID: ${RZP_KEY_ID:-}
+      RZP_KEY_SECRET: ${RZP_KEY_SECRET:-}
+      RZP_WEBHOOK_SECRET: ${RZP_WEBHOOK_SECRET:-}
+      RZP_PLAN_FREE: ${RZP_PLAN_FREE:-}
+      RZP_PLAN_PRO: ${RZP_PLAN_PRO:-}
+      RZP_PLAN_EXECUTION: ${RZP_PLAN_EXECUTION:-}
+    ports:
+      - "8010:8000"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./services/api/app:/app/app
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  faux_live:
+    build: ./services/worker
+    container_name: pulsar_faux_live
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${DB_USER}:${DB_PASSWORD}@timescaledb:5432/${DB_NAME}
+      REDIS_URL: redis://redis:6379/0
+      FAUX_LIVE_INTERVAL: "30"
+      PYTHONUNBUFFERED: "1"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./services/worker/app:/app/app
+    command: python -m app.faux_live
+    profiles: ["paper"]
+
+  worker:
+    build: ./services/worker
+    container_name: pulsar_worker
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${DB_USER}:${DB_PASSWORD}@timescaledb:5432/${DB_NAME}
+      REDIS_URL: redis://redis:6379/0
+      FRED_API_KEY: ${FRED_API_KEY}
+      EIA_API_KEY: ${EIA_API_KEY:-}
+      KITE_API_KEY: ${KITE_API_KEY:-}
+      KITE_ACCESS_TOKEN: ${KITE_ACCESS_TOKEN:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_FREE_CHANNEL_ID: ${TELEGRAM_FREE_CHANNEL_ID:-}
+      TELEGRAM_PRO_CHANNEL_ID: ${TELEGRAM_PRO_CHANNEL_ID:-}
+      PRICE_DATA_DIR: /data/prices
+      PYTHONUNBUFFERED: "1"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./services/worker/app:/app/app
+      - ./data:/data:ro
+
+volumes:
+  pulsar_pg_data:
+  pulsar_redis_data:
