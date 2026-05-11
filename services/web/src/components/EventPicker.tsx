@@ -1,7 +1,15 @@
 import type { EventRow } from "../types";
-import { format } from "date-fns";
 import Tooltip from "./Tooltip";
 import { EVENT_DESCRIPTIONS, REGIME_DESCRIPTIONS, SURPRISE_DESCRIPTIONS } from "../glossary";
+
+export const TZ_OPTIONS: { value: string; label: string; abbr: string }[] = [
+  { value: "UTC",           label: "UTC (London)",        abbr: "UTC" },
+  { value: "America/New_York", label: "ET (New York)",      abbr: "ET" },
+  { value: "Asia/Kolkata",  label: "IST (Mumbai)",       abbr: "IST" },
+  { value: "Asia/Dubai",    label: "GST (Dubai)",        abbr: "GST" },
+  { value: "Asia/Tokyo",    label: "JST (Tokyo)",        abbr: "JST" },
+  { value: "Australia/Sydney", label: "AEST (Sydney)",   abbr: "AEST" },
+];
 
 type Props = {
   eventTypes: string[];
@@ -16,6 +24,8 @@ type Props = {
   onRegimeChange: (r: string | null) => void;
   surprise: string | null;
   onSurpriseChange: (s: string | null) => void;
+  timezone: string;
+  onTimezoneChange: (tz: string) => void;
 };
 
 const REGIMES: { key: string | null; label: string; cls: string }[] = [
@@ -32,6 +42,13 @@ const SURPRISES: { key: string | null; label: string; cls: string }[] = [
   { key: "negative", label: "miss", cls: "text-bad" },
 ];
 
+function fmtInTz(utcIso: string, tz: string, fmt: Intl.DateTimeFormatOptions): string {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    ...fmt,
+  }).format(new Date(utcIso));
+}
+
 function TooltipBody({ title, body }: { title: string; body: string }) {
   return (
     <span className="block text-left">
@@ -47,6 +64,7 @@ export default function EventPicker({
   instrument, onInstrumentChange,
   regime, onRegimeChange,
   surprise, onSurpriseChange,
+  timezone, onTimezoneChange,
 }: Props) {
   const eventDesc = EVENT_DESCRIPTIONS[selectedType];
   return (
@@ -85,7 +103,7 @@ export default function EventPicker({
           {events.length === 0 && <option value="">— no releases in this filter —</option>}
           {events.map(e => (
             <option key={e.event_id} value={e.event_id}>
-              {format(new Date(e.release_time_utc), "yyyy-MM-dd HH:mm")}
+              {fmtInTz(e.release_time_utc, timezone, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })}
               {"  ·  "}
               {e.actual ?? "?"}
               {"  ·  "}
@@ -105,6 +123,19 @@ export default function EventPicker({
           <option value="EURUSD">EUR/USD</option>
           <option value="GBPUSD">GBP/USD</option>
           <option value="USDJPY">USD/JPY</option>
+        </select>
+      </div>
+
+      <div className="flex items-center gap-2">
+        <label className="text-muted text-xs">TZ</label>
+        <select
+          className="bg-ink border border-border rounded px-2 py-1 text-xs font-mono"
+          value={timezone}
+          onChange={e => onTimezoneChange(e.target.value)}
+        >
+          {TZ_OPTIONS.map(t => (
+            <option key={t.value} value={t.value}>{t.abbr}</option>
+          ))}
         </select>
       </div>
 

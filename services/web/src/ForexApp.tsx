@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import EventPicker from "./components/EventPicker";
+import EventPicker, { TZ_OPTIONS } from "./components/EventPicker";
 import ReactionChart from "./components/ReactionChart";
 import StatsSidebar from "./components/StatsSidebar";
 import Backtester from "./components/Backtester";
 import Distributions from "./components/Distributions";
 import PatternMatch from "./components/PatternMatch";
 import ForexGuide from "./global/ForexGuide";
+import SignalsGuide from "./global/SignalsGuide";
+import SignalsView from "./global/SignalsView";
 import { api } from "./api";
 import type { Candle, EnvelopePoint, EventRow, IndicatorSeries, Reaction, RegimeRow, Summary } from "./types";
 
@@ -15,7 +17,7 @@ const RESOLUTION_HR = 4;
 
 const PIP_SIZE: Record<string, number> = { EURUSD: 0.0001, GBPUSD: 0.0001, USDJPY: 0.01 };
 
-type View = "chart" | "backtest" | "distributions" | "pattern";
+type View = "chart" | "backtest" | "distributions" | "pattern" | "signals";
 
 export default function ForexApp() {
   const [eventTypes, setEventTypes] = useState<string[]>([]);
@@ -38,6 +40,9 @@ export default function ForexApp() {
   const [selectedInds, setSelectedInds] = useState<string[]>([]);
   const [indicators, setIndicators] = useState<IndicatorSeries[]>([]);
   const [showGuide, setShowGuide] = useState(false);
+  const [showSignalsGuide, setShowSignalsGuide] = useState(false);
+  const [timezone, setTimezone] = useState<string>("UTC");
+  const [chartTimezone, setChartTimezone] = useState<string>("UTC");
 
   useEffect(() => {
     api.eventsByType().then(rows => {
@@ -105,6 +110,7 @@ export default function ForexApp() {
   return (
     <div className="flex flex-col h-full w-full overflow-hidden">
       {showGuide && <ForexGuide onClose={() => setShowGuide(false)} />}
+      {showSignalsGuide && <SignalsGuide onClose={() => setShowSignalsGuide(false)} />}
       <div className="flex items-center justify-end px-4 pt-2">
         <button
           onClick={() => setShowGuide(true)}
@@ -126,6 +132,8 @@ export default function ForexApp() {
         onRegimeChange={setRegime}
         surprise={surprise}
         onSurpriseChange={setSurprise}
+        timezone={timezone}
+        onTimezoneChange={setTimezone}
       />
 
       {/* View switcher + envelope toggle */}
@@ -154,6 +162,12 @@ export default function ForexApp() {
             view === "pattern" ? "bg-accent text-ink border-accent" : "bg-ink border-border text-muted hover:text-text"
           }`}
         >Pattern-Match</button>
+        <button
+          onClick={() => setView("signals")}
+          className={`px-3 py-1 text-xs rounded font-mono border ${
+            view === "signals" ? "bg-accent text-ink border-accent" : "bg-ink border-border text-muted hover:text-text"
+          }`}
+        >Signals</button>
 
         {view === "chart" && (
           <div className="ml-auto flex items-center gap-3">
@@ -170,6 +184,18 @@ export default function ForexApp() {
                   }`}
                 >{tf}</button>
               ))}
+            </div>
+            <div className="flex items-center gap-1">
+              <span className="text-muted text-xs mr-1">TZ</span>
+              <select
+                className="bg-ink border border-border rounded px-2 py-0.5 text-xs font-mono"
+                value={chartTimezone}
+                onChange={e => setChartTimezone(e.target.value)}
+              >
+                {TZ_OPTIONS.map(t => (
+                  <option key={t.value} value={t.value}>{t.abbr}</option>
+                ))}
+              </select>
             </div>
             <div className="flex items-center gap-1">
               <span className="text-muted text-xs mr-1">INDICATORS</span>
@@ -221,6 +247,7 @@ export default function ForexApp() {
                 pipSize={PIP_SIZE[instrument] ?? 0.0001}
                 showEnvelope={showEnvelope}
                 indicators={indicators}
+                timezone={chartTimezone}
               />
             ) : selectedEvent ? (
               <div className="flex flex-col items-center justify-center h-full text-muted gap-2">
@@ -244,6 +271,18 @@ export default function ForexApp() {
               regime={regime}
               surprise={surprise}
             />
+          ) : view === "signals" ? (
+            <>
+              <div className="flex items-center justify-end px-4 pt-2">
+                <button
+                  onClick={() => setShowSignalsGuide(true)}
+                  className="px-2 py-1 text-xs rounded border border-accent/40 text-accent hover:bg-accent/20"
+                >
+                  ? How to use this tab
+                </button>
+              </div>
+              <SignalsView eventType={selectedType} instrument={instrument} />
+            </>
           ) : (
             <PatternMatch
               eventId={selectedEventId}

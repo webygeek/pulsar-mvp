@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -15,6 +16,7 @@ from .nse_ingest import ingest_latest as ingest_nse_latest
 from .options_analytics import compute_all as compute_options_analytics
 from .probability_calibrator import score_all as score_probabilities
 from .rbi_ingest import ingest_all_india_events
+from .slicer import slice_all as slice_all_fx
 from .slicer_commodity import slice_all_commodities
 from .slicer_india import slice_all_india
 from .telegram_bot import tick_scheduler as tg_tick
@@ -25,6 +27,45 @@ from .extremes_engine import (
 )
 from .extremes_backtest import poll_queue as extremes_bt_poll
 
+# ---------------------------------------------------------------------------
+# Long-running job runner — plain ThreadPoolExecutor.
+#
+# APScheduler's AsyncIOScheduler holds the event loop while a job coroutine
+# runs. Even `asyncio.to_thread()` doesn't help because the coroutine still
+# awaits the thread on the same loop.
+#
+# Solution: submit sync work to a plain ThreadPoolExecutor — it returns
+# immediately (fire-and-forget), leaving the event loop free to run
+# extremes_tick (every 60 s) and tg_tick (every 60 s) without skips.
+# ---------------------------------------------------------------------------
+_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_scheduler_ref: AsyncIOScheduler | None = None
+
+
+def _get_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _executor
+    if _executor is None:
+        _executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="pulsar-worker"
+        )
+    return _executor
+
+
+def _run_in_thread(fn, *args, label: str = "job") -> None:
+    """Submit `fn(*args)` to the shared thread pool and return immediately.
+    Any exception is logged — never propagates."""
+    def wrapper():
+        try:
+            fn(*args)
+        except Exception as exc:
+            print(f"[worker] {label} raised: {exc}")
+    fut = _get_executor().submit(wrapper)
+    fut.add_done_callback(lambda f: f.result())
+
+
+# ---------------------------------------------------------------------------
+# Pipelines
+# ---------------------------------------------------------------------------
 
 async def india_daily_pipeline() -> None:
     """Full India refresh: Bhav Copy → options analytics → slicer. Runs nightly."""
@@ -44,8 +85,7 @@ async def india_daily_pipeline() -> None:
 
 async def signals_daily_pipeline() -> None:
     """Refresh signals layer: consensus CSVs → cross-asset chains → calibrate
-    probability forecasts. Runs after FRED + India + Commodities so it sees
-    today's events and reactions."""
+    probability forecasts. Runs after FX slicer + India + Commodities."""
     try:
         await load_consensus()
     except Exception as e:
@@ -89,14 +129,36 @@ async def commodities_daily_pipeline() -> None:
         print(f"[worker] commodity aggregator failed: {e}")
 
 
+# ---------------------------------------------------------------------------
+# APScheduler wrappers — fire-and-forget into the thread pool.
+# ---------------------------------------------------------------------------
+
+def _wrap_coro(coro_fn, label: str):
+    """Run an async coroutine fn (no args) in a fresh event loop inside a thread."""
+    def _sync_wrapper():
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(coro_fn())
+        finally:
+            loop.close()
+    _run_in_thread(_sync_wrapper, label=label)
+
+
+def _run_ingest_in_thread():
+    """FRED ingest is ~60 s but could block; thread it for safety."""
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(ingest_all_events())
+    finally:
+        loop.close()
+
+
 async def main() -> None:
+    global _scheduler_ref
     print("[worker] starting")
 
-    # Initial ingestion on boot
-    try:
-        await ingest_all_events()
-    except Exception as e:
-        print(f"[worker] initial FRED ingest failed: {e}")
+    # --- Initial ingestion on boot ---
+    # Fast, safe to await inline (sub-second each).
     try:
         await ingest_all_india_events()
     except Exception as e:
@@ -105,48 +167,105 @@ async def main() -> None:
         await seed_all_commodity_events()
     except Exception as e:
         print(f"[worker] initial commodity events seed failed: {e}")
-    try:
-        await signals_daily_pipeline()
-    except Exception as e:
-        print(f"[worker] initial signals pipeline failed: {e}")
 
-    scheduler = AsyncIOScheduler(timezone="UTC")
-    # FRED (US) daily at 01:00 UTC
-    scheduler.add_job(ingest_all_events, "cron", hour=1, minute=0, id="fred_daily")
-    # India macro seed refresh daily at 01:30 UTC (cheap, picks up any seed edits)
-    scheduler.add_job(ingest_all_india_events, "cron", hour=1, minute=30, id="india_events_daily")
-    # Commodities seed (OPEC hand-curated) daily at 01:45 UTC
-    scheduler.add_job(seed_all_commodity_events, "cron", hour=1, minute=45, id="commodity_events_daily")
-    # Commodities price + inventory + China + LME + slicer + aggregator at 02:00 UTC
-    scheduler.add_job(commodities_daily_pipeline, "cron", hour=2, minute=0, id="commodities_pipeline_daily")
-    # NSE Bhav Copy + options analytics + slicer at 14:00 UTC (19:30 IST, after EOD files publish)
-    scheduler.add_job(india_daily_pipeline, "cron", hour=14, minute=0, id="india_pipeline_daily")
-    # Telegram dynamic scheduler — polls india_events every minute, fires T-15min before
-    # each upcoming event; idempotent via Redis dispatched-set. Expiry-day 09:00 IST
-    # alert is handled inside tg_tick as well.
-    scheduler.add_job(tg_tick, "interval", minutes=1, id="tg_dynamic_scheduler")
-    # Signals pipeline at 14:30 UTC (after FRED 01:00 + Commodities 02:00 + India 14:00)
-    scheduler.add_job(signals_daily_pipeline, "cron", hour=14, minute=30, id="signals_pipeline_daily")
-    # Daily-extremes engine: live tick every minute, EOD resolve at 23:30 UTC, time-cluster
-    # rebuild weekly (Sunday 03:00 UTC, after the FX week closes Friday 22:00 UTC).
-    scheduler.add_job(extremes_tick, "interval", minutes=1, id="extremes_tick",
-                      max_instances=1, coalesce=True)
-    scheduler.add_job(extremes_resolve_signals, "cron", hour=23, minute=30,
-                      id="extremes_resolve_daily")
-    scheduler.add_job(extremes_refresh_time_cluster, "cron", day_of_week="sun",
-                      hour=3, minute=0, id="extremes_time_cluster_weekly")
-    # Backtest queue poll — picks up runs enqueued via API every 30s.
-    scheduler.add_job(extremes_bt_poll, "interval", seconds=30, id="extremes_bt_poll",
-                      max_instances=1, coalesce=True)
-    scheduler.start()
-    print("[worker] scheduler running (FRED 01:00, Commodities 02:00, India 14:00, "
-          "Signals 14:30, Extremes per-min + 23:30 resolve + Sun 03:00 cluster, TG per-event)")
+    # FRED ingest (~60 s) → thread so it doesn't delay scheduler start.
+    _run_in_thread(_run_ingest_in_thread, label="FRED ingest")
+
+    # FX slicer (30–90 min, 12 instruments) → detached thread.
+    # Event loop stays free for extremes_tick + tg_tick from the first second.
+    _wrap_coro(slice_all_fx, "FX slicer")
+
+    # Signals pipeline → detached thread.
+    _wrap_coro(signals_daily_pipeline, "signals pipeline")
+
+    # --- Scheduler ---
+    _scheduler_ref = AsyncIOScheduler(timezone="UTC")
+
+    # FRED daily at 01:00 UTC
+    _scheduler_ref.add_job(
+        lambda: _run_in_thread(_run_ingest_in_thread, label="FRED ingest"),
+        "cron", hour=1, minute=0, id="fred_daily",
+    )
+    # India macro seed refresh daily at 01:30 UTC
+    _scheduler_ref.add_job(
+        lambda: _run_in_thread(
+            lambda: asyncio.new_event_loop().run_until_complete(ingest_all_india_events()),
+            label="India events ingest",
+        ),
+        "cron", hour=1, minute=30, id="india_events_daily",
+    )
+    # OPEC seed daily at 01:45 UTC
+    _scheduler_ref.add_job(
+        lambda: _run_in_thread(
+            lambda: asyncio.new_event_loop().run_until_complete(seed_all_commodity_events()),
+            label="commodity events seed",
+        ),
+        "cron", hour=1, minute=45, id="commodity_events_daily",
+    )
+    # FX slicer daily at 01:55 UTC (reactions fresh before signals at 15:00)
+    _scheduler_ref.add_job(
+        lambda: _wrap_coro(slice_all_fx, "FX slicer"),
+        "cron", hour=1, minute=55, id="fx_slicer_daily",
+        max_instances=1,
+    )
+    # Commodities pipeline at 02:30 UTC
+    _scheduler_ref.add_job(
+        lambda: _wrap_coro(commodities_daily_pipeline, "commodities pipeline"),
+        "cron", hour=2, minute=30, id="commodities_pipeline_daily",
+        max_instances=1,
+    )
+    # India pipeline at 14:00 UTC (19:30 IST, after NSE EOD publishes)
+    _scheduler_ref.add_job(
+        lambda: _wrap_coro(india_daily_pipeline, "India pipeline"),
+        "cron", hour=14, minute=0, id="india_pipeline_daily",
+        max_instances=1,
+    )
+    # Telegram per-event scheduler — every 60 s, idempotent via Redis
+    _scheduler_ref.add_job(tg_tick, "interval", minutes=1, id="tg_dynamic_scheduler")
+    # Signals pipeline at 15:00 UTC (after FX slicer + commodities + India)
+    _scheduler_ref.add_job(
+        lambda: _wrap_coro(signals_daily_pipeline, "signals pipeline"),
+        "cron", hour=15, minute=0, id="signals_pipeline_daily",
+        max_instances=1,
+    )
+    # Daily-extremes: tick every 60 s, EOD resolve at 23:30 UTC,
+    # time-cluster rebuild weekly (Sunday 03:00 UTC, after Friday 22:00 FX close).
+    # extremes_tick runs DB queries on millions of rows — push into thread pool so it
+    # never blocks the event loop. coalesce=True merges late ticks into one (idempotent).
+    _scheduler_ref.add_job(
+        lambda: _wrap_coro(extremes_tick, "extremes_tick"),
+        "interval", minutes=1,
+        id="extremes_tick", coalesce=True,
+    )
+    _scheduler_ref.add_job(
+        extremes_resolve_signals, "cron", hour=23, minute=30,
+        id="extremes_resolve_daily",
+    )
+    _scheduler_ref.add_job(
+        extremes_refresh_time_cluster, "cron", day_of_week="sun",
+        hour=3, minute=0, id="extremes_time_cluster_weekly",
+    )
+    # Backtest queue poll — every 30 s.
+    _scheduler_ref.add_job(
+        extremes_bt_poll, "interval", seconds=30,
+        id="extremes_bt_poll", max_instances=1, coalesce=True,
+    )
+
+    _scheduler_ref.start()
+    print(
+        "[worker] scheduler running (FRED 01:00, FX slicer 01:55, Commodities 02:30, "
+        "India 14:00, Signals 15:00, Extremes per-min + 23:30 resolve + Sun 03:00 cluster, "
+        "TG per-event)"
+    )
 
     stop = asyncio.Event()
     try:
         await stop.wait()
     except (KeyboardInterrupt, SystemExit):
         pass
+    finally:
+        if _executor:
+            _executor.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":

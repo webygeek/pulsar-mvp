@@ -176,6 +176,12 @@ async def slice_all():
             print("[slicer] no price_candles — nothing to slice")
             return
 
+        # Price range from MV (instant) — avoids scanning all TimescaleDB chunks.
+        range_rows = await conn.fetch(
+            "SELECT instrument, earliest, latest FROM instrument_price_range"
+        )
+        price_ranges = {r["instrument"]: r for r in range_rows}
+
         events = await conn.fetch(
             """
             SELECT event_id, event_type, release_time_utc
@@ -188,10 +194,10 @@ async def slice_all():
         print(f"[slicer] {len(events)} events × {len(instruments)} instruments = {len(events)*len(instruments)} potential reactions")
 
         for inst in instruments:
-            rng = await conn.fetchrow(
-                "SELECT MIN(time) AS earliest, MAX(time) AS latest FROM price_candles WHERE instrument = $1",
-                inst,
-            )
+            rng = price_ranges.get(inst)
+            if rng is None:
+                print(f"[slicer] {inst}: no price data — skipping")
+                continue
             print(f"[slicer] {inst} price range {rng['earliest']} → {rng['latest']}")
 
             inserted = 0

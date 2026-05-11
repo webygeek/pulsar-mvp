@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   createChart, IChartApi, ISeriesApi, LineStyle, UTCTimestamp,
 } from "lightweight-charts";
@@ -12,6 +12,7 @@ type Props = {
   pipSize?: number;            // 0.0001 for EUR/USD / GBP/USD, 0.01 for USD/JPY
   showEnvelope?: boolean;
   indicators?: IndicatorSeries[];
+  timezone?: string;          // e.g. "UTC", "Asia/Kolkata", "America/New_York"
 };
 
 const INDICATOR_COLORS = ["#f5a623", "#e8a63a", "#b794f4", "#4fd1c5", "#f687b3"];
@@ -20,9 +21,49 @@ type Zone = { left: number; width: number; color: string; label: string };
 
 const AXIS_BOTTOM_PX = 28;
 
+/**
+ * Convert a UTC Unix timestamp to display as a different timezone.
+ * Returns the Unix timestamp that, when displayed as UTC, shows the target timezone time.
+ * This shifts the visual position on the chart to the target timezone.
+ */
+function utcToTz(utcSec: number, tz: string): number {
+  const d = new Date(utcSec * 1000);
+  const utcStr = new Intl.DateTimeFormat("en-US", {
+    timeZone: "UTC",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  }).format(d);
+  const tzStr = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  }).format(d);
+  const utcParts = utcStr.match(/\d+/g)!.map(Number);
+  const tzParts = tzStr.match(/\d+/g)!.map(Number);
+  // Format: MM/DD/YYYY HH:MM:SS → indices: 0=month, 1=day, 2=year, 3=hour, 4=minute, 5=second
+  const utcDay = utcParts[0] * 10000 + utcParts[1] * 100 + utcParts[2];
+  const tzDay = tzParts[0] * 10000 + tzParts[1] * 100 + tzParts[2];
+  const utcSecs = utcParts[3] * 3600 + utcParts[4] * 60 + utcParts[5];
+  const tzSecs = tzParts[3] * 3600 + tzParts[4] * 60 + tzParts[5];
+  const dayDiff = tzDay - utcDay;
+  const offset = (dayDiff * 86400) + (tzSecs - utcSecs);
+  return utcSec + offset;
+}
+
+/** Convert all candles from UTC timestamps to target timezone. */
+function convertCandles(candles: Candle[], tz: string): Candle[] {
+  return candles.map(c => ({ ...c, time: utcToTz(c.time, tz) as UTCTimestamp }));
+}
+
+/** Convert indicator values from UTC to target timezone. */
+function convertIndicatorValues(values: { time: number; value: number }[], tz: string) {
+  return values.map(p => ({ time: utcToTz(p.time, tz) as UTCTimestamp, value: p.value }));
+}
+
 export default function ReactionChart({
   candles, releaseTimeSec, envelope = [], impactOpen = null,
   pipSize = 0.0001, showEnvelope = true, indicators = [],
+  timezone = "UTC",
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -34,6 +75,13 @@ export default function ReactionChart({
   }>({});
   const indSeriesRef = useRef<ISeriesApi<"Line">[]>([]);
   const [zones, setZones] = useState<Zone[]>([]);
+
+  // Pre-compute timezone-converted timestamps once per change
+  const convertedCandles = useMemo(() => convertCandles(candles, timezone), [candles, timezone]);
+  const releaseConverted = useMemo(() => utcToTz(releaseTimeSec, timezone), [releaseTimeSec, timezone]);
+  const tLead = useMemo(() => releaseConverted - 60 * 60, [releaseConverted]);
+  const tImp  = useMemo(() => releaseConverted + 5 * 60, [releaseConverted]);
+  const tRes  = useMemo(() => releaseConverted + 4 * 3600, [releaseConverted]);
 
   // init chart once
   useEffect(() => {
@@ -65,14 +113,14 @@ export default function ReactionChart({
   useEffect(() => {
     const series = seriesRef.current;
     const chart  = chartRef.current;
-    if (!series || !chart || candles.length === 0) return;
+    if (!series || !chart || convertedCandles.length === 0) return;
 
-    series.setData(candles.map(c => ({
+    series.setData(convertedCandles.map(c => ({
       time: c.time as UTCTimestamp,
       open: c.open, high: c.high, low: c.low, close: c.close,
     })));
     series.setMarkers([{
-      time: releaseTimeSec as UTCTimestamp,
+      time: releaseConverted as UTCTimestamp,
       position: "aboveBar",
       color: "#e8a63a",
       shape: "arrowDown",
@@ -82,11 +130,8 @@ export default function ReactionChart({
 
     const recompute = () => {
       const ts = chart.timeScale();
-      const tLead = releaseTimeSec - 60 * 60;
-      const tImp  = releaseTimeSec + 5 * 60;
-      const tRes  = releaseTimeSec + 4 * 3600;
       const xLead = ts.timeToCoordinate(tLead as UTCTimestamp);
-      const xT    = ts.timeToCoordinate(releaseTimeSec as UTCTimestamp);
+      const xT    = ts.timeToCoordinate(releaseConverted as UTCTimestamp);
       const xImp  = ts.timeToCoordinate(tImp as UTCTimestamp);
       const xRes  = ts.timeToCoordinate(tRes as UTCTimestamp);
       if (xLead == null || xT == null || xImp == null || xRes == null) return;
@@ -106,7 +151,7 @@ export default function ReactionChart({
       chart.timeScale().unsubscribeVisibleTimeRangeChange(recompute);
       resizeObs.disconnect();
     };
-  }, [candles, releaseTimeSec]);
+  }, [convertedCandles, releaseConverted, tLead, tImp, tRes]);
 
   // envelope overlay
   useEffect(() => {
@@ -126,7 +171,7 @@ export default function ReactionChart({
     const toPrice = (pips: number) => impactOpen + pips * pipSize;
     const toLineData = (key: "median" | "p16" | "p84") =>
       envelope.map(e => ({
-        time: (releaseTimeSec + e.minute_offset * 60) as UTCTimestamp,
+        time: (releaseConverted + e.minute_offset * 60) as UTCTimestamp,
         value: toPrice(e[key]),
       }));
 
@@ -147,7 +192,7 @@ export default function ReactionChart({
     p84.setData(toLineData("p84"));
 
     envSeriesRef.current = { median, p16, p84 };
-  }, [envelope, impactOpen, pipSize, showEnvelope, releaseTimeSec]);
+  }, [envelope, impactOpen, pipSize, showEnvelope, releaseConverted]);
 
   // indicator overlays
   useEffect(() => {
@@ -165,7 +210,7 @@ export default function ReactionChart({
           color, lineWidth: 1, priceLineVisible: false,
           lastValueVisible: false, crosshairMarkerVisible: false,
         });
-        s.setData(ind.values.map(p => ({ time: p.time as UTCTimestamp, value: p.value })));
+        s.setData(convertIndicatorValues(ind.values, timezone));
         indSeriesRef.current.push(s);
       } else if (ind.kind === "band") {
         const mid = chart.addLineSeries({
@@ -180,13 +225,13 @@ export default function ReactionChart({
           color, lineWidth: 1, lineStyle: LineStyle.Dashed,
           priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
         });
-        mid.setData(ind.mid.map(p => ({ time: p.time as UTCTimestamp, value: p.value })));
-        upper.setData(ind.upper.map(p => ({ time: p.time as UTCTimestamp, value: p.value })));
-        lower.setData(ind.lower.map(p => ({ time: p.time as UTCTimestamp, value: p.value })));
+        mid.setData(convertIndicatorValues(ind.mid, timezone));
+        upper.setData(convertIndicatorValues(ind.upper, timezone));
+        lower.setData(convertIndicatorValues(ind.lower, timezone));
         indSeriesRef.current.push(mid, upper, lower);
       }
     });
-  }, [indicators]);
+  }, [indicators, timezone]);
 
   return (
     <div className="relative h-full w-full">

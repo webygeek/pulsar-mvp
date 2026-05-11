@@ -466,3 +466,16 @@ export const extremesApi = {
   backtestSignals: (run_id: string) =>
     j<{ signals: any[] }>(`/signals/daily_extremes/backtest/${run_id}/signals`).then(x => x.signals),
 };
+
+export const signalsApi = {
+  surpriseBuckets: (event_type: string, instrument: string) =>
+    j<any>(`/signals/surprise-buckets?${q({ event_type, instrument })}`),
+  crossAssetChain: (event_type: string, surprise_dir = 1) =>
+    j<any>(`/signals/cross-asset/chain?${q({ event_type, surprise_dir })}`),
+  probability: (event_type: string, instrument: string, surprise_z?: number, regime?: string) =>
+    j<any>(`/signals/probability?${q({ event_type, instrument, surprise_z, regime })}`),
+  calibration: (metric?: string, instrument?: string) =>
+    j<any>(`/signals/calibration?${q({ metric, instrument })}`),
+  reliabilityDiagram: (metric: string, instrument: string, bins = 10) =>
+    j<any>(`/signals/calibration/reliability?${q({ metric, instrument, bins })}`),
+};

@@ -113,8 +113,7 @@ Upserts are idempotent on `(event_type, release_time_utc)`.
 ## Known limitations (v0)
 - India Bhav Copy only covers 2020+ in the new format. Pre-2020 options
   chain requires alternate feeds (Global Datafeeds, Dhan historical).
-- Intraday price data for Indian indices is not yet wired — daily phases
-  only. Intraday lands with Kite live layer.
-- Auth is header-stubbed (`X-User-Email`); Supabase/Clerk JWT comes with
-  billing rollout.
-- ISM Manufacturing series was discontinued at FRED post-2016.
+
+## What's left to build
+See [morefeatures.md](morefeatures.md) for the full backlog of planned features
+not yet shipped — auth, live feeds, billing, alerts, and data pipelines.

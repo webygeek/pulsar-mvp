@@ -20,6 +20,7 @@ import asyncio
 import csv
 import os
 import statistics
+from datetime import date
 from pathlib import Path
 
 import asyncpg
@@ -37,7 +38,7 @@ async def _load_csv(conn: asyncpg.Connection, path: Path) -> int:
             try:
                 event_type = row["event_type"].strip()
                 country = row["country"].strip()
-                release_date = row["release_time_utc"].strip()[:10]  # YYYY-MM-DD
+                release_date = date.fromisoformat(row["release_time_utc"].strip()[:10])  # YYYY-MM-DD → date
                 consensus = float(row["consensus"])
                 source = row.get("source", "manual").strip() or "manual"
             except (KeyError, ValueError) as e:
@@ -51,7 +52,7 @@ async def _load_csv(conn: asyncpg.Connection, path: Path) -> int:
                     consensus_source = $2
                 WHERE event_type = $3
                   AND country    = $4
-                  AND release_time_utc::date = $5::date
+                  AND release_time_utc::date = $5
                 """,
                 consensus, source, event_type, country, release_date,
             )
