@@ -11,4 +11,11 @@ build/
 .DS_Store
 .idea/
 .vscode/
-data/
+
+# Data files (except backup)
+data/prices/
+data/commodities/
+data/consensus/
+!data/dump.sql.gz
+!data/README.md
+!data/restore.sh
